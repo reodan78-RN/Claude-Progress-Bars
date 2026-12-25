@@ -26,3 +26,7 @@ claude plugin install fortschritt --marketplace reodan78-RN/Claude-Progress-Bars
 In der Desktop-App: neben dem Eingabefeld auf **+** klicken, dann **Plugins** und
 **Add marketplace** wählen, `reodan78-RN/Claude-Progress-Bars` eingeben und
 **Add plugin** wählen.
+
+## Lizenz
+
+[MIT](LICENSE)
