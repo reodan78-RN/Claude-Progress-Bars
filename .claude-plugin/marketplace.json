@@ -1,0 +1,11 @@
+{
+  "name": "claude-progress-bars",
+  "owner": { "name": "reodan78-RN" },
+  "plugins": [
+    {
+      "name": "fortschritt",
+      "source": "./",
+      "description": "Zeigt Fortschritt und Restzeit von Auftrag und Hintergrundaufgaben neben dem Chat"
+    }
+  ]
+}
