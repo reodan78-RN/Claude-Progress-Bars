@@ -30,6 +30,8 @@ export type Task = {
   key: string
   startedAt: number
   outputPath?: string
+  /** Der Auftrag wartet auf diesen Befehl. */
+  isForeground?: boolean
   percent?: number
 }
 

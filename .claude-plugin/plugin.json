@@ -1,6 +1,6 @@
 {
   "name": "fortschritt",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zeigt Fortschritt und Restzeit von Auftrag und Hintergrundaufgaben neben dem Chat",
   "license": "MIT",
   "types": "./types/index.d.ts"

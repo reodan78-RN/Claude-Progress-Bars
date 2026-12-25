@@ -19,7 +19,7 @@ const PANE = {
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
 const PLAN = 'mcp__ccd_turn__update_plan'
 
-type World = { result?: unknown; agents?: unknown[]; output?: string; store?: Record<string, unknown> }
+type World = { runsMs?: number; result?: unknown; agents?: unknown[]; output?: string; store?: Record<string, unknown> }
 
 const setUp = async ($: any, on: any, world: World) => {
   const clock = mock.clock(on, { now: 1_000_000 })
@@ -31,7 +31,13 @@ const setUp = async ($: any, on: any, world: World) => {
   on('turn.complete', () => ({ text: '' }))
   on('session.state', (_: any, e: any) => ({ status: e.status }))
   on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
-  on('tool.call', () => ({ result: world.result ?? {} }))
+  const answer = async () => {
+    if (world.runsMs) await clock.sleep(world.runsMs)
+
+    return { result: world.result ?? {} }
+  }
+  on('tool.call', answer)
+  on('tool.run', answer)
   on('agent.list', () => ({ value: world.agents ?? [] }))
   on('fs.stat', () => ({ value: { kind: 'file', size: world.output?.length ?? 0, mtimeMs: 0, isLink: false } }))
   on('fs.read', () => ({ value: world.output ?? '' }))
@@ -82,7 +88,9 @@ test('der Auftrag zeigt Balken, Schritt und Restzeit', async ($, on) => {
   for (const surface of SURFACES) {
     expect(await bar($, surface, '1 von 3 Schritten')).toBe('33 %')
     expect(await has($, surface, /Läuft seit 2 Min\. · noch ca\. 4 Min\./)).toBe(true)
-    expect(await has($, surface, /Jetzt: Bauen/)).toBe(true)
+    expect(await has($, surface, /^✓ Lesen$/)).toBe(true)
+    expect(await has($, surface, /^▸ Bauen$/)).toBe(true)
+    expect(await has($, surface, /^○ Testen$/)).toBe(true)
   }
 })
 
@@ -95,13 +103,13 @@ test('ein Befehl zeigt eigene Prozente und verschwindet am Ende', async ($, on) 
   await $.tool.call({ tool: 'Bash', command: 'make all', description: 'Build', run_in_background: true })
   await clock.advance(MIN)
   expect(await bar($, 'desktop', 'Build')).toBe('25 %')
-  expect(await has($, 'desktop', /Hintergrund \(1\)/)).toBe(true)
+  expect(await has($, 'desktop', /Laufende Aufgaben \(1\)/)).toBe(true)
   await $.prompt.submit({
     text: '<task-notification>\n<task-id>b7</task-id>\n<status>completed</status>\n</task-notification>',
     wait: false,
     origin: { kind: 'task-notification' },
   } as any)
-  expect(await has($, 'desktop', /Hintergrund \(0\)/)).toBe(true)
+  expect(await has($, 'desktop', /Laufende Aufgaben \(0\)/)).toBe(true)
 
   // Der zweite Lauf desselben Befehls kennt nun die übliche Dauer.
   world.output = ''
@@ -122,7 +130,7 @@ test('Agenten und Befehle stehen nebeneinander', async ($, on) => {
   })
   await $.tool.call({ tool: 'Bash', command: 'sleep 9', description: 'Warten', run_in_background: true })
   await clock.advance(MIN)
-  expect(await has($, 'desktop', /Hintergrund \(2\)/)).toBe(true)
+  expect(await has($, 'desktop', /Laufende Aufgaben \(2\)/)).toBe(true)
   expect(await bar($, 'desktop', 'Recherche')).toBe('~50 %')
   expect(await has($, 'desktop', /^Warten$/)).toBe(true)
   expect(await has($, 'desktop', /Fertig/)).toBe(false)
@@ -158,4 +166,43 @@ test('ein offener Plan wartet auf Hintergrundaufgaben, sonst pausiert er', async
   world.result = { message: '', task_id: 'b1', task_type: 'local_bash' }
   await $.tool.call({ tool: 'TaskStop', task_id: 'b1' })
   expect(await has($, 'desktop', /Pausiert nach/)).toBe(true)
+})
+
+test('ein langer Befehl im Vordergrund erscheint als Aufgabe', async ($, on) => {
+  const clock = await setUp($, on, { runsMs: 10 * MIN })
+  const call = { tool: 'Bash', tool_use_id: 'u1', command: 'tests', description: 'Ganze Testreihe' }
+  const first = $.tool.run(call as any)
+  await clock.advance(2000)
+  expect(await has($, 'desktop', /Ganze Testreihe/)).toBe(false)
+  await clock.advance(8 * MIN)
+  for (const surface of SURFACES) {
+    expect(await has($, surface, /Laufende Aufgaben \(1\)/)).toBe(true)
+    expect(await has($, surface, /Ganze Testreihe/)).toBe(true)
+    expect(await has($, surface, /Vordergrund · läuft seit 8 Min\./)).toBe(true)
+  }
+  await clock.advance(2 * MIN)
+  await first
+  expect(await has($, 'desktop', /Keine laufenden Aufgaben/)).toBe(true)
+
+  // Der nächste Lauf kennt die übliche Dauer.
+  void $.tool.run({ ...call, tool_use_id: 'u2' } as any)
+  await clock.advance(5 * MIN)
+  expect(await bar($, 'desktop', 'Ganze Testreihe')).toBe('~50 %')
+})
+
+test('Befehle eines Unteragenten erscheinen nicht doppelt', async ($, on) => {
+  const clock = await setUp($, on, { runsMs: 10 * MIN })
+  void $.tool.run({ tool: 'Bash', tool_use_id: 'u1', command: 'x', description: 'Innen', agentId: 'a1' } as any)
+  await clock.advance(MIN)
+  expect(await has($, 'desktop', /Innen/)).toBe(false)
+})
+
+test('ein Abbruch räumt Befehle im Vordergrund weg', async ($, on) => {
+  const clock = await setUp($, on, { runsMs: 10 * MIN })
+  await $.turn.start({ text: 'los', turnId: 't1' })
+  void $.tool.run({ tool: 'Bash', tool_use_id: 'u1', command: 'x', description: 'Lang' } as any)
+  await clock.advance(MIN)
+  expect(await has($, 'desktop', /Lang/)).toBe(true)
+  await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 5, isAborted: true, turnId: 't1' } as any)
+  expect(await has($, 'desktop', /Keine laufenden Aufgaben/)).toBe(true)
 })

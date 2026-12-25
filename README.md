@@ -1,7 +1,8 @@
 # Fortschritt
 
 Panel für den Code-Tab von Claude Desktop. Es zeigt neben dem Chat, wie weit der
-aktuelle Auftrag ist, wie lange er noch dauert und welche Hintergrundaufgaben laufen.
+aktuelle Auftrag ist, welche Schritte offen sind, wie lange er noch dauert und welche
+Aufgaben gerade laufen: Hintergrundaufgaben, Unteragenten und Befehle ab 5 Sekunden.
 
 - Öffnet sich bei genug Platz von selbst, sonst mit `/fortschritt`.
 - `~` und „ca.“ kennzeichnen Schätzungen. Ohne Grundlage steht dort nur die Laufzeit.

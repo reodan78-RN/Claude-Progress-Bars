@@ -189,11 +189,11 @@ export const estimateJob = (job: Job, now: number): JobEstimate => {
   const measured = done - job.baseDone
   let remainingMs: number | null = null
   if (measured > 0 && done < job.steps.length) {
-    const average = job.lastDoneMs / measured
-    // Dauert ein Schritt länger als üblich, bleibt ein Rest stehen.
-    const rest = running
-      ? Math.max(average - (active - job.lastDoneMs), average / 4)
-      : 0
+    const usual = job.lastDoneMs / measured
+    const current = active - job.lastDoneMs
+    // Dauert ein Schritt länger als üblich, zählt er schon zum Tempo.
+    const average = current > usual ? active / (measured + 1) : usual
+    const rest = running ? Math.max(average - current, average / 4) : 0
     remainingMs = rest + pending * average
   }
 

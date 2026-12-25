@@ -26,6 +26,9 @@ const TICK_MS = 1000
 /** Agenten und Ausgabedateien werden nur jeden dritten Takt gelesen. */
 const SLOW_TICKS = 3
 const TAIL_BYTES = 4096
+/** Kürzere Befehle im Vordergrund würden nur aufblitzen. */
+const FOREGROUND_MIN_MS = 5000
+const STEP_MARK = { completed: '✓', in_progress: '▸', pending: '○' } as const
 
 const jobAtom = atom({ plugin: 'fortschritt', key: 'job' } as const, emptyJob, { shape: 'job-1' })
 const tasksAtom = atom({ plugin: 'fortschritt', key: 'tasks' } as const, [], { shape: 'tasks-1' })
@@ -34,6 +37,17 @@ const historyAtom = atom({ plugin: 'fortschritt', key: 'history' } as const, {},
 const nowAtom = atom({ plugin: 'fortschritt', key: 'now' } as const, 0)
 
 const HISTORY_KEY = 'history-1'
+
+const TRACKED_TOOLS = [
+  'Bash',
+  'Monitor',
+  'Workflow',
+  'TaskStop',
+  'TodoWrite',
+  'TaskCreate',
+  'TaskUpdate',
+  'mcp__ccd_turn__update_plan',
+] as const
 
 const changeJob = async (
   $: EngineInterface,
@@ -79,6 +93,12 @@ const finishTask = async (
 const trackTask = async ($: EngineInterface, task: Task): Promise<void> => {
   await update($, tasksAtom, list => [...list.filter(one => one.id !== task.id), task])
   await update($, nowAtom, now => Math.max(now, task.startedAt))
+}
+
+const dropForeground = async ($: EngineInterface, id?: string): Promise<void> => {
+  await update($, tasksAtom, list =>
+    list.filter(one => !one.isForeground || (id !== undefined && one.id !== id)),
+  )
 }
 
 const readAgents = async ($: EngineInterface): Promise<Task[]> =>
@@ -216,6 +236,7 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
+      await dropForeground($)
       await changeJob($, (job, now) => endTurn(job, now, e.isAborted))
     } else {
       const agent = (await read($, agentsAtom)).find(one => one.id === e.agentId)
@@ -233,7 +254,41 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('tool.call', async ($, e, next) => {
+  // Erst hier ist die Erlaubnis erteilt: Warten auf den Menschen zählt nicht mit.
+  on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
+    // Befehle eines Unteragenten stecken schon in dessen Zeile.
+    if (e.agentId !== undefined || e.run_in_background) return next(e)
+
+    const startedAt = await $.clock.now()
+    const task: Task = {
+      id: `vordergrund-${e.tool_use_id}`,
+      kind: 'shell',
+      label: (e.description || e.command).slice(0, 80),
+      key: historyKey('shell', e.command),
+      startedAt,
+      isForeground: true,
+    }
+    await trackTask($, task)
+    try {
+      const ran = await next(e)
+      const durationMs = (await $.clock.now()) - startedAt
+      const isDone =
+        ran.deny === undefined &&
+        !ran.isError &&
+        !ran.result?.backgroundTaskId &&
+        !ran.result?.interrupted
+      if (isDone && durationMs >= FOREGROUND_MIN_MS) {
+        await remember($, task.key, durationMs)
+      }
+
+      return ran
+    } finally {
+      await dropForeground($, task.id)
+    }
+  })
+
+  // Nur diese Werkzeuge: Ein Hook auf alle nähme Webabrufen den Hintergrund.
+  on('tool.call', { tool: TRACKED_TOOLS }, async ($, e, next) => {
     const startedAt = await $.clock.now()
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError) return ran
@@ -299,7 +354,9 @@ export const register: Register = on => {
     const now = await read($, nowAtom)
     const job = await read($, jobAtom)
     const history = await read($, historyAtom)
-    const tasks = [...(await read($, tasksAtom)), ...(await read($, agentsAtom))]
+    const tasks = [...(await read($, tasksAtom)), ...(await read($, agentsAtom))].filter(
+      task => !task.isForeground || now - task.startedAt >= FOREGROUND_MIN_MS,
+    )
     const seen = estimateJob(job, now)
     const percent = seen.total ? Math.round((seen.done / seen.total) * 100) : 0
 
@@ -334,11 +391,19 @@ export const register: Register = on => {
             />
           )}
           <Text>{rest ? `${timing} · ${rest}` : timing}</Text>
-          {isActive && seen.current && <Text dimColor>{`Jetzt: ${seen.current}`}</Text>}
           {isActive && seen.total === 0 && <Text dimColor>Noch keine Schrittliste</Text>}
         </Box>
+        {seen.total > 0 && (
+          <Box flexDirection="column">
+            {job.steps.map(step => (
+              <Text bold={step.status === 'in_progress'} dimColor={step.status !== 'in_progress'}>
+                {`${STEP_MARK[step.status]} ${step.text}`}
+              </Text>
+            ))}
+          </Box>
+        )}
         <Box flexDirection="column" gap={1}>
-          <Text bold>{`Hintergrund (${tasks.length})`}</Text>
+          <Text bold>{`Laufende Aufgaben (${tasks.length})`}</Text>
           {tasks.length === 0 && <Text dimColor>Keine laufenden Aufgaben</Text>}
           {tasks.map(task => {
             const one = estimateTask(task, history[task.key]?.d ?? [], now)
@@ -362,7 +427,7 @@ export const register: Register = on => {
                     valueText={`${one.isEstimated ? '~' : ''}${Math.round(one.percent)} %`}
                   />
                 )}
-                <Text dimColor>{`Läuft seit ${formatDuration(one.elapsedMs)} · ${left}`}</Text>
+                <Text dimColor>{`${task.isForeground ? 'Vordergrund' : 'Hintergrund'} · läuft seit ${formatDuration(one.elapsedMs)} · ${left}`}</Text>
               </Box>
             )
           })}

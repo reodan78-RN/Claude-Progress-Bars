@@ -45,6 +45,16 @@ describe('Auftrag', () => {
     expect(estimateJob(job, MIN).remainingMs).toBe(3 * MIN)
   })
 
+  test('ein ungewöhnlich langer Schritt hebt die Schätzung an', () => {
+    let job = applyPlan(startTurn(emptyJob, 't1', 0), items('in_progress', 'pending', 'pending'), 0)
+    job = applyPlan(job, { advance: true }, MIN)
+    const early = estimateJob(job, 1.5 * MIN).remainingMs!
+    const late = estimateJob(job, 9 * MIN).remainingMs!
+    expect(early).toBe(1.5 * MIN)
+    // Zwei Schritte haben 9 Min. gebraucht: 4,5 Min. für den letzten, plus Rest.
+    expect(late).toBeGreaterThan(4.5 * MIN)
+  })
+
   test('done und start springen in der Liste', () => {
     let job = applyPlan(startTurn(emptyJob, 't1', 0), items('in_progress', 'pending', 'pending'), 0)
     job = applyPlan(job, { done: [1, 2], start: 3 }, MIN)
