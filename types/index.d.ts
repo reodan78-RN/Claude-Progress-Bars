@@ -29,13 +29,31 @@ export type Task = {
   label: string
   key: string
   startedAt: number
+  /** Ausgabe der Shell und Datei, in die der Lauf umleitet. */
   outputPath?: string
+  logPath?: string
+  /** Buchstaben und Ziffern des Befehls, um seinen Prozess zu finden. */
+  matchText?: string
+  pid?: number
+  marks?: Mark[]
+  cpuMs?: number
+  /** Gerade beschäftigte Kerne. */
+  cpuRate?: number
+  tests?: TestProgress
   /** Der Auftrag wartet auf diesen Befehl. */
   isForeground?: boolean
   percent?: number
 }
 
-export type History = Record<string, { d: number[]; t: number }>
+export type Counts = { done: number; total: number }
+export type TestProgress = Counts & { current?: string; open: string[] }
+/** CPU-Zeit zu einem Zeitpunkt, beides in Millisekunden. */
+export type Mark = { t: number; cpu: number }
+export type Machine = { cores: number | null; load: number | null; marks: Mark[] }
+
+/** Ein früherer Lauf: Dauer, CPU-Zeit und Zahl der Tests. */
+export type Sample = { ms: number; cpuMs?: number; tests?: number }
+export type History = Record<string, { d: Sample[]; t: number }>
 
 declare module 'claude-code' {
   interface PluginState {
@@ -44,6 +62,7 @@ declare module 'claude-code' {
       tasks: Shaped<Task[]>
       agents: Shaped<Task[]>
       history: Shaped<History>
+      machine: Shaped<Machine>
       now: number
     }
   }

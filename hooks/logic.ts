@@ -1,4 +1,4 @@
-import type { History, Job, Step, StepStatus, Task, TaskKind } from '../types'
+import type { History, Job, Sample, Step, StepStatus, Task, TaskKind } from '../types'
 
 const MAX_SAMPLES = 10
 const MAX_KEYS = 200
@@ -181,7 +181,8 @@ export type JobEstimate = {
   remainingMs: number | null
 }
 
-export const estimateJob = (job: Job, now: number): JobEstimate => {
+/** `blockingMs`: Restzeit laufender Aufgaben, auf die der Auftrag wartet. */
+export const estimateJob = (job: Job, now: number, blockingMs = 0): JobEstimate => {
   const active = activeMs(job, now)
   const done = countDone(job.steps)
   const pending = job.steps.filter(step => step.status === 'pending').length
@@ -193,7 +194,7 @@ export const estimateJob = (job: Job, now: number): JobEstimate => {
     const current = active - job.lastDoneMs
     // Dauert ein Schritt länger als üblich, zählt er schon zum Tempo.
     const average = current > usual ? active / (measured + 1) : usual
-    const rest = running ? Math.max(average - current, average / 4) : 0
+    const rest = Math.max(running ? Math.max(average - current, average / 4) : 0, blockingMs)
     remainingMs = rest + pending * average
   }
 
@@ -210,58 +211,90 @@ export type TaskEstimate = {
   percent: number | null
   isEstimated: boolean
   isOverdue: boolean
+  /** Ohne Vergleichslauf, nur aus dem bisherigen Tempo der Tests. */
+  isRough: boolean
+  /** Der Lauf bekommt deutlich weniger CPU als sonst. */
+  isSlowed: boolean
   elapsedMs: number
   remainingMs: number | null
+  /** Frühere Läufe, auf denen die Schätzung beruht. */
+  runs: number
+  usualCores: number | null
 }
 
 /** So viele frühere Läufe braucht eine Schätzung; Agenten streuen stärker. */
-const samplesNeeded: Record<TaskKind, number> = {
+const runsNeeded: Record<TaskKind, number> = {
   shell: 1,
   workflow: 1,
   agent: 3,
   monitor: Infinity,
 }
 
+const median = (values: readonly number[]): number | null =>
+  [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? null
+
+/** Ab diesem Anteil eines Kerns rechnet ein Lauf, statt zu warten. */
+const CPU_BOUND = 0.5
+/** So viele fertige Tests braucht eine Schätzung aus dem Tempo. */
+const PACE_TESTS = 5
+/** Erst so weit über der üblichen Dauer gilt der Vergleich als überholt. */
+const OVERRUN = 1.1
+
 export const estimateTask = (
   task: Task,
-  samples: readonly number[],
+  samples: readonly Sample[],
   now: number,
 ): TaskEstimate => {
   const elapsedMs = Math.max(0, now - task.startedAt)
-  if (task.percent !== undefined) {
-    const hasPace = task.percent >= 3 && elapsedMs >= 2000
+  const known = samples.length >= runsNeeded[task.kind] ? samples : []
+  const total = task.tests?.total
+  /** Hat die Testreihe heute mehr Tests, dauert sie entsprechend länger. */
+  const grown = (one: Sample): number => (total && one.tests ? total / one.tests : 1)
+  const usualMs = median(known.map(one => one.ms * grown(one)))
+  const measured = known.filter(one => one.cpuMs !== undefined && one.ms > 0)
+  const usualCpuMs = median(measured.map(one => (one.cpuMs ?? 0) * grown(one)))
+  const usualCores = median(measured.map(one => (one.cpuMs ?? 0) / one.ms))
 
-    return {
-      percent: task.percent,
-      isEstimated: false,
-      isOverdue: false,
-      elapsedMs,
-      remainingMs: hasPace
-        ? (elapsedMs * (100 - task.percent)) / task.percent
-        : null,
-    }
-  }
+  const isCpuBound = usualCores !== null && usualCores >= CPU_BOUND
+  const rate = task.cpuRate ?? null
+  const hasRate = isCpuBound && rate !== null && rate > 0.05
+  const own = task.tests ? (task.tests.done / task.tests.total) * 100 : task.percent
 
-  const sorted = [...samples].sort((a, b) => a - b)
-  const usual = sorted[Math.floor(sorted.length / 2)]
-  if (!usual || sorted.length < samplesNeeded[task.kind]) {
-    return {
-      percent: null,
-      isEstimated: false,
-      isOverdue: false,
-      elapsedMs,
-      remainingMs: null,
-    }
-  }
-
-  const isOverdue = elapsedMs >= usual
+  // CPU-Zeit ist je Lauf fast gleich, die Uhrzeit hängt vom übrigen Betrieb ab.
+  const share =
+    isCpuBound && usualCpuMs && task.cpuMs !== undefined
+      ? task.cpuMs / usualCpuMs
+      : usualMs
+        ? elapsedMs / usualMs
+        : null
+  const fromHistory =
+    share === null || share >= 1
+      ? null
+      : hasRate && usualCpuMs && task.cpuMs !== undefined
+        ? (usualCpuMs - task.cpuMs) / rate
+        : (1 - share) * (usualMs ?? 0)
+  const fromPace =
+    own !== undefined &&
+    (share === null || share >= OVERRUN || !task.tests) &&
+    own >= 3 &&
+    elapsedMs >= 2000 &&
+    (!task.tests || task.tests.done >= PACE_TESTS)
+      ? (elapsedMs * (100 - own)) / own
+      : null
+  const isOverdue = share !== null && share >= 1 && fromPace === null
+  // Tests dauern sehr verschieden lang: Der Anteil an der Laufzeit sagt mehr.
+  const usesShare = share !== null && (own === undefined || (task.tests !== undefined && fromPace === null))
 
   return {
-    percent: Math.min(95, Math.round((elapsedMs / usual) * 100)),
-    isEstimated: true,
+    percent: usesShare ? Math.min(95, Math.round(share * 100)) : (own ?? null),
+    isEstimated: usesShare,
     isOverdue,
+    isRough: task.tests !== undefined && fromHistory === null && fromPace !== null,
+    isSlowed: isCpuBound && rate !== null && rate < usualCores * 0.6,
     elapsedMs,
-    remainingMs: isOverdue ? null : usual - elapsedMs,
+    remainingMs: fromHistory ?? fromPace,
+    runs: known.length,
+    usualCores,
   }
 }
 
@@ -306,10 +339,10 @@ export const historyKey = (kind: TaskKind, text: string): string => {
 export const addSample = (
   history: History,
   key: string,
-  durationMs: number,
+  sample: Sample,
   now: number,
 ): History => {
-  const d = [...(history[key]?.d ?? []), Math.round(durationMs)].slice(-MAX_SAMPLES)
+  const d = [...(history[key]?.d ?? []), sample].slice(-MAX_SAMPLES)
   const entries = Object.entries({ ...history, [key]: { d, t: now } })
 
   return Object.fromEntries(

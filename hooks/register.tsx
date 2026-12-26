@@ -1,7 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { History, Job, Task, TaskKind } from '../types'
+import type { History, Job, Machine, Mark, Sample, Task, TaskKind, TestProgress } from '../types'
+import {
+  describeCommand,
+  joinProgress,
+  logPathOf,
+  parseCounts,
+  parseProgressFile,
+} from './command'
 import {
   addSample,
   addStep,
@@ -19,6 +26,17 @@ import {
   resumeClock,
   startTurn,
 } from './logic'
+import type { TaskEstimate } from './logic'
+import {
+  PS_COMMAND,
+  addMark,
+  cpuRate,
+  findRoot,
+  matchText,
+  parseProcesses,
+  treeOf,
+} from './processes'
+import type { ProcessRow } from './processes'
 
 const PANE = 'fortschritt'
 const TITLE = 'Fortschritt'
@@ -26,17 +44,25 @@ const TICK_MS = 1000
 /** Agenten und Ausgabedateien werden nur jeden dritten Takt gelesen. */
 const SLOW_TICKS = 3
 const TAIL_BYTES = 4096
-/** Kürzere Befehle im Vordergrund würden nur aufblitzen. */
-const FOREGROUND_MIN_MS = 5000
+const PROGRESS_BYTES = 262_144
+/** So viele offene Testdateien nennt das Panel beim Namen. */
+const OPEN_SHOWN = 5
+/** Kürzere Befehle blitzen nur auf und taugen nicht als Vergleich. */
+const MIN_RUN_MS = 5000
 const STEP_MARK = { completed: '✓', in_progress: '▸', pending: '○' } as const
 
 const jobAtom = atom({ plugin: 'fortschritt', key: 'job' } as const, emptyJob, { shape: 'job-1' })
-const tasksAtom = atom({ plugin: 'fortschritt', key: 'tasks' } as const, [], { shape: 'tasks-1' })
-const agentsAtom = atom({ plugin: 'fortschritt', key: 'agents' } as const, [], { shape: 'tasks-1' })
-const historyAtom = atom({ plugin: 'fortschritt', key: 'history' } as const, {}, { shape: 'history-1' })
+const tasksAtom = atom({ plugin: 'fortschritt', key: 'tasks' } as const, [], { shape: 'tasks-2' })
+const agentsAtom = atom({ plugin: 'fortschritt', key: 'agents' } as const, [], { shape: 'tasks-2' })
+const historyAtom = atom({ plugin: 'fortschritt', key: 'history' } as const, {}, { shape: 'history-2' })
+const machineAtom = atom(
+  { plugin: 'fortschritt', key: 'machine' } as const,
+  { cores: null, load: null, marks: [] },
+  { shape: 'machine-1' },
+)
 const nowAtom = atom({ plugin: 'fortschritt', key: 'now' } as const, 0)
 
-const HISTORY_KEY = 'history-1'
+const HISTORY_KEY = 'history-2'
 
 const TRACKED_TOOLS = [
   'Bash',
@@ -62,12 +88,12 @@ const changeJob = async (
 const remember = async (
   $: EngineInterface,
   key: string,
-  durationMs: number,
+  sample: Sample,
 ): Promise<void> => {
   const now = await $.clock.now()
   for (let attempt = 0; attempt < 3; attempt++) {
     const held = await $.store.get(HISTORY_KEY, { isVersioned: true })
-    const next = addSample((held.value ?? {}) as History, key, durationMs, now)
+    const next = addSample((held.value ?? {}) as History, key, sample, now)
     const { isSet } = await $.store.set(HISTORY_KEY, next, { ifVersion: held.version })
     if (isSet) {
       await update($, historyAtom, () => next)
@@ -75,6 +101,23 @@ const remember = async (
       return
     }
   }
+}
+
+/** Ein Lauf taugt als Vergleich, wenn er durchlief, auch mit roten Tests. */
+const rememberTask = async (
+  $: EngineInterface,
+  task: Task,
+  isCompleted: boolean,
+): Promise<void> => {
+  const ms = (await $.clock.now()) - task.startedAt
+  // Die letzten Tests enden oft zwischen zwei Messungen.
+  const didRunAll = task.tests !== undefined && task.tests.done >= task.tests.total * 0.98
+  if (ms < MIN_RUN_MS || task.kind === 'monitor' || !(isCompleted || didRunAll)) return
+  await remember($, task.key, {
+    ms,
+    ...(task.cpuMs === undefined ? {} : { cpuMs: task.cpuMs }),
+    ...(task.tests === undefined ? {} : { tests: task.tests.total }),
+  })
 }
 
 const finishTask = async (
@@ -85,9 +128,7 @@ const finishTask = async (
   const task = (await read($, tasksAtom)).find(one => one.id === id)
   if (!task) return
   await update($, tasksAtom, list => list.filter(one => one.id !== id))
-  if (isCompleted && task.kind !== 'monitor') {
-    await remember($, task.key, (await $.clock.now()) - task.startedAt)
-  }
+  await rememberTask($, task, isCompleted)
 }
 
 const trackTask = async ($: EngineInterface, task: Task): Promise<void> => {
@@ -112,15 +153,128 @@ const readAgents = async ($: EngineInterface): Promise<Task[]> =>
       startedAt: agent.startTime,
     }))
 
-const readPercent = async ($: EngineInterface, path: string): Promise<number | null> => {
+const readTail = async ($: EngineInterface, path: string): Promise<string> => {
   try {
     const { size } = await $.fs.stat(path)
     const offset = Math.max(0, size - TAIL_BYTES)
 
-    return parsePercent(await $.fs.read(path, { offset, length: TAIL_BYTES }))
+    return await $.fs.read(path, { offset, length: TAIL_BYTES })
   } catch {
-    return null
+    // Die Datei entsteht oft erst mit der ersten Ausgabe.
+    return ''
   }
+}
+
+/** Nur Prozesse dieser Sitzung: Andere starten womöglich denselben Befehl. */
+const ownProcesses = async (
+  $: EngineInterface,
+  rows: readonly ProcessRow[],
+): Promise<readonly ProcessRow[]> => {
+  try {
+    const own = treeOf(rows, Number((await $.process.hookEnv()).CLAUDE_PID))
+
+    return own.length > 0 ? own : rows
+  } catch {
+    return rows
+  }
+}
+
+const readProcesses = async ($: EngineInterface): Promise<ProcessRow[]> => {
+  try {
+    const { stdout } = await $.process.run(PS_COMMAND, { timeoutMs: 5000 })
+
+    return parseProcesses(stdout)
+  } catch {
+    // Ohne `ps` (Windows) bleibt die Schätzung nach Uhrzeit.
+    return []
+  }
+}
+
+/** Zählerstände aller Testläufer im Prozessbaum, die `--progress-file` nutzen. */
+const readProgressFiles = async (
+  $: EngineInterface,
+  tree: readonly ProcessRow[],
+): Promise<TestProgress | null> => {
+  const paths = new Set(
+    tree.flatMap(row => /--progress-file=(\/\S+)/.exec(row.args)?.[1] ?? []),
+  )
+  const parts: TestProgress[] = []
+  for (const path of paths) {
+    try {
+      const part = parseProgressFile(await $.fs.read(path, { offset: 0, length: PROGRESS_BYTES }))
+      if (part) parts.push(part)
+    } catch {
+      // Der Testläufer hat noch nichts geschrieben.
+    }
+  }
+
+  return joinProgress(parts)
+}
+
+const measureTask = async (
+  $: EngineInterface,
+  task: Task,
+  rows: readonly ProcessRow[],
+  taken: Set<number>,
+  now: number,
+): Promise<Task> => {
+  const pid =
+    task.pid !== undefined && rows.some(row => row.pid === task.pid)
+      ? task.pid
+      : findRoot(rows, task.matchText ?? '', taken)
+  let next: Task = task
+  if (pid !== undefined) {
+    taken.add(pid)
+    const tree = treeOf(rows, pid)
+    const cpuMs = Math.max(task.cpuMs ?? 0, tree.reduce((sum, row) => sum + row.cpuMs, 0))
+    const marks: Mark[] = addMark(task.marks ?? [], { t: now, cpu: cpuMs })
+    const rate = cpuRate(marks)
+    const tests = await readProgressFiles($, tree)
+    next = {
+      ...next,
+      pid,
+      cpuMs,
+      marks,
+      ...(rate === null ? {} : { cpuRate: rate }),
+      ...(tests ? { tests } : {}),
+    }
+  }
+  for (const path of [task.logPath, task.outputPath]) {
+    if (!path) continue
+    const tail = await readTail($, path)
+    const counts = parseCounts(tail)
+    // Die Fortschrittsdatei ist genauer als ein Zähler in der Ausgabe.
+    if (counts && !next.tests?.current) return { ...next, tests: { ...counts, open: [] } }
+    const percent = parsePercent(tail)
+    if (percent !== null) return { ...next, percent }
+  }
+
+  return next
+}
+
+const refreshMachine = async (
+  $: EngineInterface,
+  rows: readonly ProcessRow[],
+  now: number,
+): Promise<void> => {
+  let { cores } = await read($, machineAtom)
+  if (cores === null) {
+    try {
+      const { stdout } = await $.process.run(['getconf', '_NPROCESSORS_ONLN'])
+      cores = Number(stdout.trim()) || null
+    } catch {
+      return
+    }
+  }
+  const cpu = rows.reduce((sum, row) => sum + row.cpuMs, 0)
+  await update($, machineAtom, (held): Machine => {
+    // Nach einer Pause wäre das alte Fenster kein aktueller Wert mehr.
+    const recent = held.marks.filter(mark => now - mark.t < 60_000)
+    const marks = addMark(recent, { t: now, cpu })
+    const rate = cpuRate(marks)
+
+    return { cores, marks, load: rate === null || !cores ? null : Math.min(1, rate / cores) }
+  })
 }
 
 const refreshTasks = async ($: EngineInterface): Promise<void> => {
@@ -130,13 +284,33 @@ const refreshTasks = async ($: EngineInterface): Promise<void> => {
     await update($, agentsAtom, () => agents)
   }
 
-  for (const task of await read($, tasksAtom)) {
-    if (!task.outputPath) continue
-    const percent = await readPercent($, task.outputPath)
-    if (percent === null || percent === task.percent) continue
+  const shells = (await read($, tasksAtom)).filter(task => task.kind === 'shell')
+  if (shells.length === 0) return
+  const now = await $.clock.now()
+  const all = await readProcesses($)
+  if (all.length > 0) await refreshMachine($, all, now)
+  const rows = await ownProcesses($, all)
+  const taken = new Set(shells.flatMap(task => task.pid ?? []))
+  for (const task of shells) {
+    const measured = await measureTask($, task, rows, taken, now)
     await update($, tasksAtom, list =>
-      list.map(one => (one.id === task.id ? { ...one, percent } : one)),
+      list.map(one => (one.id === task.id ? { ...measured, isForeground: one.isForeground } : one)),
     )
+  }
+}
+
+/** Was einen Shell-Befehl wiedererkennbar und messbar macht. */
+const describeShell = async (
+  $: EngineInterface,
+  command: string,
+): Promise<Pick<Task, 'key' | 'matchText' | 'logPath'>> => {
+  const logPath = logPathOf(command, await $.session.cwd())
+  const project = await $.session.root()
+
+  return {
+    key: historyKey('shell', `${project} ${describeCommand(command).signature}`),
+    matchText: matchText(command),
+    ...(logPath ? { logPath } : {}),
   }
 }
 
@@ -201,6 +375,19 @@ const tick = async ($: EngineInterface): Promise<void> => {
   }
 }
 
+const formatCores = (cores: number): string => cores.toFixed(1).replace('.', ',')
+
+const describeLoad = (rate: number, seen: TaskEstimate, machine: Machine): string => {
+  const own = `CPU: ${formatCores(rate)}${machine.cores ? ` von ${machine.cores}` : ''} Kernen`
+  const slowed =
+    seen.isSlowed && seen.usualCores !== null
+      ? ` · gebremst, sonst ${formatCores(seen.usualCores)}`
+      : ''
+  const load = machine.load === null ? '' : ` · Rechner ${Math.round(machine.load * 100)} %`
+
+  return own + load + slowed
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -241,7 +428,7 @@ export const register: Register = on => {
     } else {
       const agent = (await read($, agentsAtom)).find(one => one.id === e.agentId)
       await update($, agentsAtom, list => list.filter(one => one.id !== e.agentId))
-      if (agent && e.reason === 'answer') await remember($, agent.key, e.durationMs)
+      if (agent && e.reason === 'answer') await remember($, agent.key, { ms: e.durationMs })
     }
 
     return next(e)
@@ -264,22 +451,20 @@ export const register: Register = on => {
       id: `vordergrund-${e.tool_use_id}`,
       kind: 'shell',
       label: (e.description || e.command).slice(0, 80),
-      key: historyKey('shell', e.command),
+      ...(await describeShell($, e.command)),
       startedAt,
       isForeground: true,
     }
     await trackTask($, task)
     try {
       const ran = await next(e)
-      const durationMs = (await $.clock.now()) - startedAt
-      const isDone =
-        ran.deny === undefined &&
-        !ran.isError &&
-        !ran.result?.backgroundTaskId &&
-        !ran.result?.interrupted
-      if (isDone && durationMs >= FOREGROUND_MIN_MS) {
-        await remember($, task.key, durationMs)
-      }
+      const result = ran.result as
+        | { backgroundTaskId?: string; interrupted?: boolean }
+        | undefined
+      const isOver =
+        ran.deny === undefined && !result?.backgroundTaskId && !result?.interrupted
+      const seen = (await read($, tasksAtom)).find(one => one.id === task.id)
+      if (isOver && seen) await rememberTask($, seen, !ran.isError)
 
       return ran
     } finally {
@@ -298,7 +483,11 @@ export const register: Register = on => {
     const result = ran.result as Record<string, any> | undefined
 
     const task = backgroundTask(tool, input, result, startedAt)
-    if (task) await trackTask($, task)
+    if (task && e.tool === 'Bash') {
+      // Wechselt ein Befehl in den Hintergrund, bleiben seine Messwerte.
+      const before = (await read($, tasksAtom)).find(one => one.id === `vordergrund-${e.tool_use_id}`)
+      await trackTask($, { ...before, ...task, ...(await describeShell($, e.command)), isForeground: false })
+    } else if (task) await trackTask($, task)
     if (tool === 'TaskStop') {
       await finishTask($, String(result?.task_id ?? input.task_id ?? ''), false)
     }
@@ -354,10 +543,16 @@ export const register: Register = on => {
     const now = await read($, nowAtom)
     const job = await read($, jobAtom)
     const history = await read($, historyAtom)
+    const machine = await read($, machineAtom)
     const tasks = [...(await read($, tasksAtom)), ...(await read($, agentsAtom))].filter(
-      task => !task.isForeground || now - task.startedAt >= FOREGROUND_MIN_MS,
+      task => !task.isForeground || now - task.startedAt >= MIN_RUN_MS,
     )
-    const seen = estimateJob(job, now)
+    const estimates = new Map(
+      tasks.map(task => [task.id, estimateTask(task, history[task.key]?.d ?? [], now)]),
+    )
+    const waitsFor = tasks.filter(task => task.isForeground || job.status === 'paused')
+    const blockingMs = Math.max(0, ...waitsFor.map(task => estimates.get(task.id)?.remainingMs ?? 0))
+    const seen = estimateJob(job, now, blockingMs)
     const percent = seen.total ? Math.round((seen.done / seen.total) * 100) : 0
 
     const since = formatDuration(seen.activeMs)
@@ -406,7 +601,8 @@ export const register: Register = on => {
           <Text bold>{`Laufende Aufgaben (${tasks.length})`}</Text>
           {tasks.length === 0 && <Text dimColor>Keine laufenden Aufgaben</Text>}
           {tasks.map(task => {
-            const one = estimateTask(task, history[task.key]?.d ?? [], now)
+            const one = estimates.get(task.id) ?? estimateTask(task, [], now)
+            const { tests } = task
             const left = task.kind === 'monitor'
               ? 'läuft bis zum Stopp'
               : one.isOverdue
@@ -424,10 +620,32 @@ export const register: Register = on => {
                     label={task.label}
                     value={one.percent}
                     max={100}
-                    valueText={`${one.isEstimated ? '~' : ''}${Math.round(one.percent)} %`}
+                    valueText={`${one.isEstimated ? '~' : ''}${Math.floor(one.percent)} %`}
                   />
                 )}
+                {tests && (
+                  <Text>{`${tests.done} von ${tests.total} fertig · ${tests.total - tests.done} offen`}</Text>
+                )}
+                {tests?.current && <Text dimColor>{`Jetzt: ${tests.current}`}</Text>}
+                {tests && tests.open.length > 0 && (
+                  <Text dimColor>
+                    {`Offen: ${tests.open.slice(0, OPEN_SHOWN).join(', ')}${
+                      tests.open.length > OPEN_SHOWN
+                        ? ` und ${tests.open.length - OPEN_SHOWN} weitere`
+                        : ''
+                    }`}
+                  </Text>
+                )}
                 <Text dimColor>{`${task.isForeground ? 'Vordergrund' : 'Hintergrund'} · läuft seit ${formatDuration(one.elapsedMs)} · ${left}`}</Text>
+                {task.cpuRate !== undefined && (
+                  <Text dimColor>{describeLoad(task.cpuRate, one, machine)}</Text>
+                )}
+                {one.isRough && <Text dimColor>Grob geschätzt aus dem bisherigen Tempo</Text>}
+                {one.runs > 0 && (
+                  <Text dimColor>
+                    {`Vergleich mit ${one.runs === 1 ? '1 früheren Lauf' : `${one.runs} früheren Läufen`}`}
+                  </Text>
+                )}
               </Box>
             )
           })}

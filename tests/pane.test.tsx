@@ -19,7 +19,7 @@ const PANE = {
 const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
 const PLAN = 'mcp__ccd_turn__update_plan'
 
-type World = { runsMs?: number; result?: unknown; agents?: unknown[]; output?: string; store?: Record<string, unknown> }
+type World = { ps?: string; files?: Record<string, string>; runsMs?: number; result?: unknown; agents?: unknown[]; output?: string; store?: Record<string, unknown> }
 
 const setUp = async ($: any, on: any, world: World) => {
   const clock = mock.clock(on, { now: 1_000_000 })
@@ -39,8 +39,15 @@ const setUp = async ($: any, on: any, world: World) => {
   on('tool.call', answer)
   on('tool.run', answer)
   on('agent.list', () => ({ value: world.agents ?? [] }))
-  on('fs.stat', () => ({ value: { kind: 'file', size: world.output?.length ?? 0, mtimeMs: 0, isLink: false } }))
-  on('fs.read', () => ({ value: world.output ?? '' }))
+  const file = (path: string) => world.files?.[path] ?? world.output ?? ''
+  on('fs.stat', (_: any, e: any) => ({ value: { kind: 'file', size: file(e.path).length, mtimeMs: 0, isLink: false } }))
+  on('fs.read', (_: any, e: any) => ({ value: file(e.path) }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PID: '10' } }))
+  on('session.cwd', () => ({ value: '/p' }))
+  on('session.root', () => ({ value: '/p' }))
+  on('process.run', (_: any, e: any) => ({
+    value: { exitCode: 0, stdout: e.argv[0] === 'getconf' ? '8\n' : (world.ps ?? ''), stderr: '' },
+  }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   return clock
@@ -121,7 +128,7 @@ test('ein Befehl zeigt eigene Prozente und verschwindet am Ende', async ($, on) 
 test('Agenten und Befehle stehen nebeneinander', async ($, on) => {
   const key = historyKey('agent', 'Explore')
   const clock = await setUp($, on, {
-    store: { 'history-1': { [key]: { d: [2 * MIN, 2 * MIN, 2 * MIN], t: 1 } } },
+    store: { 'history-2': { [key]: { d: [{ ms: 2 * MIN }, { ms: 2 * MIN }, { ms: 2 * MIN }], t: 1 } } },
     result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1' },
     agents: [
       { id: 'a1', description: 'Recherche', type: 'Explore', status: 'running', kind: 'local_agent', startTime: 1_000_000 },
@@ -169,24 +176,24 @@ test('ein offener Plan wartet auf Hintergrundaufgaben, sonst pausiert er', async
 })
 
 test('ein langer Befehl im Vordergrund erscheint als Aufgabe', async ($, on) => {
-  const clock = await setUp($, on, { runsMs: 10 * MIN })
+  const clock = await setUp($, on, { runsMs: 2 * MIN })
   const call = { tool: 'Bash', tool_use_id: 'u1', command: 'tests', description: 'Ganze Testreihe' }
   const first = $.tool.run(call as any)
   await clock.advance(2000)
   expect(await has($, 'desktop', /Ganze Testreihe/)).toBe(false)
-  await clock.advance(8 * MIN)
+  await clock.advance(MIN)
   for (const surface of SURFACES) {
     expect(await has($, surface, /Laufende Aufgaben \(1\)/)).toBe(true)
     expect(await has($, surface, /Ganze Testreihe/)).toBe(true)
-    expect(await has($, surface, /Vordergrund · läuft seit 8 Min\./)).toBe(true)
+    expect(await has($, surface, /Vordergrund · läuft seit 1 Min\./)).toBe(true)
   }
-  await clock.advance(2 * MIN)
+  await clock.advance(MIN)
   await first
   expect(await has($, 'desktop', /Keine laufenden Aufgaben/)).toBe(true)
 
   // Der nächste Lauf kennt die übliche Dauer.
   void $.tool.run({ ...call, tool_use_id: 'u2' } as any)
-  await clock.advance(5 * MIN)
+  await clock.advance(MIN)
   expect(await bar($, 'desktop', 'Ganze Testreihe')).toBe('~50 %')
 })
 
@@ -205,4 +212,51 @@ test('ein Abbruch räumt Befehle im Vordergrund weg', async ($, on) => {
   expect(await has($, 'desktop', /Lang/)).toBe(true)
   await $.turn.complete({ reason: 'aborted', answer: '', durationMs: 5, isAborted: true, turnId: 't1' } as any)
   expect(await has($, 'desktop', /Keine laufenden Aufgaben/)).toBe(true)
+})
+
+const ps = (cpu: string) => `
+  5 1 00:09:00 zsh -c eval 'claude -p; tools/check.sh > /tmp/a.log 2>&1'
+  10 5 00:00:00 claude
+  20 10 00:00:00 zsh -c eval 'tools/check.sh > /tmp/a.log 2>&1'
+  21 20 ${cpu} godot --progress-file=/p/r/1.json
+`
+
+test('eine Testreihe zeigt Zähler, offene Tests, CPU und lastabhängige Restzeit', async ($, on) => {
+  const key = historyKey('shell', '/p check.sh')
+  const open = ['c', 'd', 'e', 'f', 'g', 'h', 'i'].map(one => `test_${one}.gd`)
+  const world: World = {
+    store: { 'history-2': { [key]: { d: [{ ms: 20 * MIN, cpuMs: 20 * MIN, tests: 2000 }], t: 1 } } },
+    result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'b1', backgroundOutputPath: '/tmp/leer' },
+    files: { '/p/r/1.json': JSON.stringify({ done: 500, total: 2000, current: 'test_b.gd', open }) },
+    ps: ps('00:05:00'),
+  }
+  const clock = await setUp($, on, world)
+  await $.tool.call({
+    tool: 'Bash', tool_use_id: 'u1', command: 'tools/check.sh > /tmp/a.log 2>&1', description: 'Prüfungen', run_in_background: true,
+  } as any)
+  // Der Rechner ist belegt: In 30 Sekunden kommen nur 15 CPU-Sekunden dazu.
+  for (let i = 1; i <= 15; i++) {
+    world.ps = ps(`00:05:${String(Math.floor(i * 1.5)).padStart(2, '0')}`)
+    await clock.advance(3000)
+  }
+  for (const surface of SURFACES) {
+    expect(await bar($, surface, 'Prüfungen')).toBe('~27 %')
+    expect(await has($, surface, /^500 von 2000 fertig · 1500 offen$/)).toBe(true)
+    expect(await has($, surface, /^Jetzt: test_b\.gd$/)).toBe(true)
+    expect(await has($, surface, /^Offen: test_c\.gd, .*test_g\.gd und 2 weitere$/)).toBe(true)
+    expect(await has($, surface, /CPU: 0,5 von 8 Kernen .*gebremst, sonst 1,0/)).toBe(true)
+    expect(await has($, surface, /noch ca\. (29|30) Min\./)).toBe(true)
+    expect(await has($, surface, /Vergleich mit 1 früheren Lauf/)).toBe(true)
+  }
+})
+
+test('anders verpackt gilt es als dieselbe Testreihe', async ($, on) => {
+  const world: World = { runsMs: MIN }
+  const clock = await setUp($, on, world)
+  const first = $.tool.run({ tool: 'Bash', tool_use_id: 'u1', command: 'tools/check.sh > /tmp/1.log; tail /tmp/1.log', description: 'Eins' } as any)
+  await clock.advance(MIN)
+  await first
+  void $.tool.run({ tool: 'Bash', tool_use_id: 'u2', command: 'cd /p && time bash tools/check.sh 2>&1 | tail -5', description: 'Zwei' } as any)
+  await clock.advance(MIN / 2)
+  expect(await bar($, 'desktop', 'Zwei')).toBe('~50 %')
 })
